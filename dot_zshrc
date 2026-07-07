@@ -115,6 +115,7 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
 
     ## System env
     export EDITOR=nvim
+    export SYSTEMD_EDITOR=nvim
     export GCM_CREDENTIAL_STORE=secretservice
 
     ## Add MangoHUD to path
