@@ -126,8 +126,6 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
     export NPM_CONFIG_CACHE="$XDG_CACHE_HOME"/npm                             
     export NPM_CONFIG_TMP="$XDG_RUNTIME_DIR"/npm 
 
-
-
     ## Add MangoHUD to path
     export PATH="$PATH:/usr/bin/mangohud:/usr/lib/mangohud:/usr/lib32/mangohud"
     export PATH="$PATH:$HOME/.cache/.bun/bin"
