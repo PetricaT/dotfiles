@@ -155,7 +155,7 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
     export PATH="$PATH:$HOME/.local/bin"
     safe_source "$HOME/.jabba/jabba.sh"
     # [ -s "$HOME/.jabba/jabba.sh" ] && source "$HOME/.jabba/jabba.sh"
-
+    export PATH="$PATH:$HOME/.local/share/pnpm/bin"
     plugins=(
         zoxide
         zsh-autosuggestions
