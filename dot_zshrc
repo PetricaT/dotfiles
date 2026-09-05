@@ -162,6 +162,11 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
         colored-man-pages
     )
 
+  eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh)"
+
+  # opencode
+  export PATH=/home/petrica/.opencode/bin:$PATH
+
 fi
 # ──────────────────────────────────────────────────────────────────────────────
 #                         END OF OS-SPECIFIC CONFIGS
