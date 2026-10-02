@@ -119,12 +119,12 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
     export GCM_CREDENTIAL_STORE=secretservice
 
     ## Cleanup caches and configs 
-    export CUDA_CACHE_PATH="$XDG_CACHE_HOME"/nv 
-    export DOTNET_CLI_HOME="$XDG_DATA_HOME"/dotnet
-    export GTK2_RC_FILES="$XDG_CONFIG_HOME"/gtk-2.0/gtkrc 
-    export NPM_CONFIG_INIT_MODULE="$XDG_CONFIG_HOME"/npm/config/npm-init.js   
-    export NPM_CONFIG_CACHE="$XDG_CACHE_HOME"/npm                             
-    export NPM_CONFIG_TMP="$XDG_RUNTIME_DIR"/npm 
+    export CUDA_CACHE_PATH="$XDG_CACHE_HOME/nv"
+    export DOTNET_CLI_HOME="$XDG_DATA_HOME/dotnet"
+    export GTK2_RC_FILES="$XDG_CONFIG_HOME/gtk-2.0/gtkrc"
+    export NPM_CONFIG_INIT_MODULE="$XDG_CONFIG_HOME/npm/config/npm-init.js"   
+    export NPM_CONFIG_CACHE="$XDG_CACHE_HOME/npm"
+    export NPM_CONFIG_TMP="$XDG_RUNTIME_DIR/npm"
 
     ## Add MangoHUD to path
     export PATH="$PATH:/usr/bin/mangohud:/usr/lib/mangohud:/usr/lib32/mangohud"

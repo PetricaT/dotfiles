@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;
+Actions=ProtonLaunchConfig
+
+[Desktop Action ProtonLaunchConfig]
+Name=Proton Launch Settings…
+Icon=wine
+Exec=python3 /home/petrica/.local/share/proton-launcher/proton-launch-config.py

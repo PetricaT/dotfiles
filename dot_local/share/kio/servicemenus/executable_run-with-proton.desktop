@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;
+Actions=RunWithProton;
+Icon=wine
+
+[Desktop Action RunWithProton]
+Name=Run with Proton
+Icon=wine
+Exec=/home/petrica/.local/share/proton-launcher/proton-launch.sh %f
