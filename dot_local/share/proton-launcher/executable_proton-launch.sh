@@ -4,8 +4,8 @@ TARGET="$1"
 # Set to true for a single shared prefix, false for per-game prefixes
 SHARED_PREFIX=true
 
-# PROTON="/home/petrica/.steam/steam/steamapps/common/Proton Hotfix/proton"
-PROTON="/home/petrica/.steam/steam/steamapps/common/Proton - Experimental/proton"
+# PROTON="$HOME/.steam/steam/steamapps/common/Proton Hotfix/proton"
+PROTON="$HOME/.steam/steam/steamapps/common/Proton - Experimental/proton"
 PREFIXES_BASE="$HOME/.local/share/proton-prefixes"
 
 # Wine DLL overrides. One entry per dll (or comma-separated dlls sharing the
