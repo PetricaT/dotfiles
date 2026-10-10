@@ -23,7 +23,7 @@ with open(Path.home() / ".zshrc.bak", "r") as source:
             if comment.match(line):
                 line: str = line.replace("#", "").replace("-", "").replace("─", "").strip()
                 line: str = f" {line} "
-                dest.write(f"# {line:─^78}")
+                dest.write(f"# {line:─^78}\n")
             else:
                 dest.write(line)
 
