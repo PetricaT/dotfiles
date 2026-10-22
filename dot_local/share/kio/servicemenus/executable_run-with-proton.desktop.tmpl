@@ -2,10 +2,15 @@
 Type=Service
 ServiceTypes=KonqPopupMenu/Plugin
 MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;
-Actions=RunWithProton;
+Actions=RunWithProton;RunWithProtonSandboxed;
 Icon=wine
 
 [Desktop Action RunWithProton]
 Name=Run with Proton
 Icon=wine
 Exec={{ .chezmoi.homeDir }}/.local/share/proton-launcher/proton-launch.sh %f
+
+[Desktop Action RunWithProtonSandboxed]
+Name=Run with Proton (Sandboxed)
+Icon=security-high
+Exec={{ .chezmoi.homeDir }}/.local/share/proton-launcher/proton-launch.sh --sandbox %f

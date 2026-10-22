@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
+SANDBOX=false
+if [ "$1" = "--sandbox" ]; then SANDBOX=true; shift; fi
 TARGET="$1"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Set to true for a single shared prefix, false for per-game prefixes
 SHARED_PREFIX=true
@@ -26,6 +29,19 @@ else
     WINEPREFIX="$PREFIXES_BASE/$(printf '%s' "$TARGET" | md5sum | cut -c1-8)"
 fi
 
+if [ "$SANDBOX" = true ]; then
+    # Sandboxed runs get their own prefix per exe, never the shared/Steam ones, so a rogue exe
+    # can't tamper with anything another program uses.
+    if ! "$SCRIPT_DIR/proton_sandbox.py" check >/dev/null 2>&1; then
+        konsole --hold -e sh -c '"$1" check; echo; echo "Sandbox unavailable - refusing to run unsandboxed."' _ "$SCRIPT_DIR/proton_sandbox.py"
+        exit 1
+    fi
+    WINEPREFIX="$PREFIXES_BASE/sandbox-$(printf '%s' "$(realpath -m -- "$TARGET")" | md5sum | cut -c1-8)"
+    export PROTON_REAL="$PROTON"
+    export PROTON_SANDBOX=1
+    PROTON="$SCRIPT_DIR/proton_sandbox.py"
+fi
+
 mkdir -p "$WINEPREFIX"
 
 export STEAM_COMPAT_DATA_PATH="$WINEPREFIX"
@@ -40,7 +56,5 @@ PREFIX_SIZE=$(du -sb "$WINEPREFIX" 2>/dev/null | cut -f1 | awk '
       else if (b < 1073741824) printf "%.1f MB", b/1024/1024
       else printf "%.2f GB", b/1024/1024/1024
     }')
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 konsole -e python3 "$SCRIPT_DIR/proton_monitor.py" "$PROTON" "$TARGET" "$WINEPREFIX" "$PREFIX_SIZE" "$WINEDLLOVERRIDES"

@@ -7,6 +7,7 @@ Requires: PySide6 (pacman -S pyside6)
 Optional: winetricks, protontricks on PATH for the tool buttons.
 """
 import glob
+import json
 import os
 import re
 import shlex
@@ -15,15 +16,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGroupBox,
-    QHBoxLayout, QLineEdit, QMessageBox, QScrollArea, QToolButton,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "proton-launch" / "config.sh"
+SANDBOX_CONFIG = CONFIG.parent / "sandbox.json"
+SANDBOX_DEFAULTS = {"network": "gated", "audio": True, "game_dir": "rw",
+                    "display": "1920x1080", "fullscreen": False}
 PREFIXES_BASE = HOME / ".local/share/proton-prefixes"
 SHARED = PREFIXES_BASE / "shared"
 STEAM_ROOTS = [
@@ -145,9 +150,72 @@ def write_config(shared, proton, prefix, enabled, disabled):
     tmp.replace(CONFIG)
 
 
+def load_sandbox():
+    cfg = dict(SANDBOX_DEFAULTS)
+    try:
+        cfg.update(json.loads(SANDBOX_CONFIG.read_text()))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def write_sandbox(cfg):
+    SANDBOX_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SANDBOX_CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2))
+    tmp.replace(SANDBOX_CONFIG)
+
+
 # ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
+
+class NetRulesDialog(QDialog):
+    """Per-program network rules the sandbox prompt saved ("always allow/deny")."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        import proton_netgate          # same folder; no Qt dependency
+        self.gate = proton_netgate
+        self.setWindowTitle("Sandbox network rules")
+        self.resize(520, 420)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Saved answers from the sandbox's network prompt, per program."))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Program / destination", "Rule"])
+        self.tree.setColumnWidth(0, 380)
+        lay.addWidget(self.tree, 1)
+        row = QHBoxLayout()
+        rm = QPushButton("Remove selected")
+        rm.clicked.connect(self.remove_selected)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        row.addWidget(rm)
+        row.addStretch()
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.reload()
+
+    def reload(self):
+        self.tree.clear()
+        for exe, rules in sorted(self.gate.load_rules().items()):
+            top = QTreeWidgetItem([exe, ""])
+            top.setFlags(top.flags() & ~Qt.ItemIsSelectable)
+            self.tree.addTopLevelItem(top)
+            for kind in ("allow", "deny"):
+                for key in rules.get(kind, []):
+                    child = QTreeWidgetItem([key, kind])
+                    child.setData(0, Qt.UserRole, (exe, kind, key))
+                    top.addChild(child)
+            top.setExpanded(True)
+
+    def remove_selected(self):
+        for item in self.tree.selectedItems():
+            data = item.data(0, Qt.UserRole)
+            if data:
+                self.gate.remove_rule(*data)
+        self.reload()
+
 
 class DllRow(QWidget):
     def __init__(self, name, flags, enabled, on_remove):
@@ -185,7 +253,7 @@ class ConfigDialog(QDialog):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Proton Launch Settings")
-        self.resize(560, 640)
+        self.resize(560, 800)
 
         cfg = load_config()
         libs = steam_libraries()
@@ -232,6 +300,38 @@ class ConfigDialog(QDialog):
         lay.addLayout(tools)
         root.addWidget(box)
         self._update_tool_buttons()
+
+        # --- sandbox ------------------------------------------------------
+        sb = load_sandbox()
+        box = QGroupBox("Sandbox  (right-click > Run with Proton (Sandboxed))")
+        lay = QVBoxLayout(box)
+        self.sb_net = QComboBox()
+        self.sb_net.addItem("Network: ask before every new destination", "gated")
+        self.sb_net.addItem("Network: none at all", "off")
+        self.sb_net.setCurrentIndex(max(0, self.sb_net.findData(sb["network"])))
+        self.sb_dir = QComboBox()
+        self.sb_dir.addItem("Program's own folder: read-write", "rw")
+        self.sb_dir.addItem("Program's own folder: read-only", "ro")
+        self.sb_dir.setCurrentIndex(max(0, self.sb_dir.findData(sb["game_dir"])))
+        self.sb_audio = QCheckBox("Audio  (the program could also record from your microphone)")
+        self.sb_audio.setChecked(bool(sb["audio"]))
+        disp = QHBoxLayout()
+        disp.addWidget(QLabel("Private display size"))
+        self.sb_size = QLineEdit(sb["display"])
+        self.sb_size.setValidator(QRegularExpressionValidator(r"\d{3,5}x\d{3,5}"))
+        self.sb_size.setMaximumWidth(110)
+        self.sb_full = QCheckBox("Fullscreen")
+        self.sb_full.setChecked(bool(sb["fullscreen"]))
+        disp.addWidget(self.sb_size)
+        disp.addWidget(self.sb_full)
+        disp.addStretch()
+        rules = QPushButton("Network rules...")
+        rules.clicked.connect(lambda: NetRulesDialog(self).exec())
+        for w in (self.sb_net, self.sb_dir, self.sb_audio):
+            lay.addWidget(w)
+        lay.addLayout(disp)
+        lay.addWidget(rules, 0, Qt.AlignLeft)
+        root.addWidget(box)
 
         # --- dll overrides ------------------------------------------------
         box = QGroupBox("Wine DLL overrides")
@@ -360,6 +460,10 @@ class ConfigDialog(QDialog):
         off = [r.entry() for r in self.rows if not r.check.isChecked()]
         write_config(self.shared.isChecked(), self.runner.currentData(),
                      self.prefix.currentData(), on, off)
+        size = self.sb_size.text() if self.sb_size.hasAcceptableInput() else SANDBOX_DEFAULTS["display"]
+        write_sandbox({"network": self.sb_net.currentData(), "audio": self.sb_audio.isChecked(),
+                       "game_dir": self.sb_dir.currentData(), "display": size,
+                       "fullscreen": self.sb_full.isChecked()})
         self.accept()
 
 

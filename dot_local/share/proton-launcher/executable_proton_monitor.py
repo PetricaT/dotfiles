@@ -555,11 +555,13 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
     closing_start = None
 
     header_lines = [
-        f"Proton : {proton}",
+        f"Proton : {os.environ.get('PROTON_REAL', proton)}",
         f"Target : {target}",
         f"Prefix : {prefix}",
         f"Size   : {size_str}",
     ]
+    if os.environ.get("PROTON_SANDBOX"):
+        header_lines.append("Sandbox: ON - private display, network gated (events in log below)")
     dll_entries = parse_dll_overrides(dll_overrides_str)
     dll_name_w = max([len(n) for n, _ in dll_entries], default=0)
     dll_lines = [
