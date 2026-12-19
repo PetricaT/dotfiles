@@ -295,8 +295,9 @@ class Broker:
         self.session = {}                 # key -> (allowed, expires|None)
         self.pending = {}                 # key -> threading.Event
         self.lock = threading.Lock()
-        self.prompt_lock = threading.Lock()
+        self.prompt_lock = threading.RLock()
         self.prompts = 0
+        self.scopes = {}                  # key -> 'host' | 'domain', the scope chosen in the last prompt
 
     def start(self):
         if os.path.exists(self.sock_path):
@@ -338,6 +339,21 @@ class Broker:
             c.close()
 
     # -- decision --
+    @staticmethod
+    def candidates(key):
+        """Rule keys that cover `key`: itself and wildcard domains ('*.example.com' covers example.com and below)."""
+        out = [key, "*." + key]
+        labels = key.split(".")
+        if not key.replace(".", "").isdigit() and ":" not in key:
+            out += ["*." + ".".join(labels[i:]) for i in range(1, len(labels) - 1)]
+        return out
+
+    @staticmethod
+    def domain_key(name):
+        parts = name.lower().strip(".").split(".")
+        keep = 3 if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go") else 2
+        return "*." + ".".join(parts[-keep:])
+
     def connect(self, ip, port, name):
         key = (name or ip).lower()
         shown = f"{name} ({ip}:{port})" if name else f"{ip}:{port}"
@@ -366,15 +382,17 @@ class Broker:
 
     def decide(self, key, ip, port, name):
         rules = load_rules(self.rules_path).get(self.exe, {})
-        if key in rules.get("deny", []):
+        cands = self.candidates(key)
+        if any(c in rules.get("deny", []) for c in cands):
             return False
-        if key in rules.get("allow", []):
+        if any(c in rules.get("allow", []) for c in cands):
             return True
         while True:
             with self.lock:
-                hit = self.session.get(key)
-                if hit and (hit[1] is None or hit[1] > time.time()):
-                    return hit[0]
+                for c in cands:
+                    hit = self.session.get(c)
+                    if hit and (hit[1] is None or hit[1] > time.time()):
+                        return hit[0]
                 ev = self.pending.get(key)
                 if ev is None:
                     self.pending[key] = ev = threading.Event()
@@ -385,24 +403,56 @@ class Broker:
                 ev.wait(PROMPT_TIMEOUT + 35)
                 continue
             try:
-                verdict = self._prompt(key, ip, port, name)
+                # Prompts are shown one at a time. A host that queued behind another prompt may already be
+                # covered by its answer (e.g. "any server in example.com"), so look again before asking.
+                with self.prompt_lock:
+                    ans = self._known(cands)
+                    if ans is None:
+                        verdict = self._prompt(key, ip, port, name)
+                        ans = self._record(key, name, verdict)
             finally:
-                pass
-            with self.lock:
-                if verdict == "allow_always":
-                    add_rule(self.exe, "allow", key, self.rules_path)
-                    self.session[key] = (True, None)
-                elif verdict == "deny_always":
-                    add_rule(self.exe, "deny", key, self.rules_path)
-                    self.session[key] = (False, None)
-                elif verdict == "allow_once":
-                    self.session[key] = (True, None)
-                elif verdict == "deny":
-                    self.session[key] = (False, None)
-                else:                      # timeout / error
-                    self.session[key] = (False, time.time() + TIMEOUT_DENY_CACHE)
-                self.pending.pop(key).set()
-            return self.session[key][0]
+                with self.lock:
+                    self.pending.pop(key).set()
+            return ans[0]
+
+    def _known(self, cands):
+        """(allowed, None) when saved rules or an earlier answer this run already cover the host, else None."""
+        rules = load_rules(self.rules_path).get(self.exe, {})
+        if any(c in rules.get("deny", []) for c in cands):
+            return (False, None)
+        if any(c in rules.get("allow", []) for c in cands):
+            return (True, None)
+        with self.lock:
+            for c in cands:
+                hit = self.session.get(c)
+                if hit and (hit[1] is None or hit[1] > time.time()):
+                    return hit
+        return None
+
+    def _record(self, key, name, verdict):
+        with self.lock:
+            scope = self.scopes.pop(key, "host")
+            rkey = self.domain_key(name) if (scope == "domain" and name) else key     # what the answer covers
+            if verdict == "allow_always":
+                add_rule(self.exe, "allow", rkey, self.rules_path)
+                self.session[rkey] = ans = (True, None)
+            elif verdict == "deny_always":
+                add_rule(self.exe, "deny", rkey, self.rules_path)
+                self.session[rkey] = ans = (False, None)
+            elif verdict == "allow_once":
+                self.session[rkey] = ans = (True, None)
+            elif verdict == "deny":
+                self.session[rkey] = ans = (False, None)
+            else:                      # timeout / error
+                self.session[key] = ans = (False, time.time() + TIMEOUT_DENY_CACHE)
+            return ans
+
+    def _icon(self):
+        """The program's cached icon (made when a menu shortcut was created), if there is one."""
+        import hashlib
+        p = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "proton-launcher/icons" / \
+            (hashlib.md5(os.path.realpath(self.exe).encode()).hexdigest()[:10] + ".png")
+        return str(p) if p.is_file() else None
 
     def _prompt(self, key, ip, port, name):
         with self.prompt_lock:
@@ -415,12 +465,18 @@ class Broker:
                 "--timeout", str(PROMPT_TIMEOUT)]
             if name:
                 cmd += ["--host", name]
+            icon = self._icon()
+            if icon:
+                cmd += ["--icon", icon]
+            cmd += ["--path", self.exe]
             if not self.public_check(ip) and not name:
                 cmd.append("--local")
             self.log(f"net: asking user about {name or ip}:{port}")
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=PROMPT_TIMEOUT + 15)
-                v = json.loads(r.stdout.strip().splitlines()[-1])["verdict"]
+                reply = json.loads(r.stdout.strip().splitlines()[-1])
+                v = reply["verdict"]
+                self.scopes[key] = "domain" if reply.get("scope") == "domain" else "host"
                 return v if v in ("allow_once", "allow_always", "deny", "deny_always") else "timeout"
             except Exception as e:
                 self.log(f"net: prompt failed ({e}); denying")

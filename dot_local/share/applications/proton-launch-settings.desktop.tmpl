@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Proton Launch Settings
+GenericName=Windows game launcher settings
+Comment=Settings, library and running programs for Run with Proton
+Keywords=proton;wine;windows;games;launcher;sandbox;prefix;exe;
+Icon=wine
+Exec=python3 {{ .chezmoi.homeDir }}/.local/share/proton-launcher/proton-launch-config.py %f
+Terminal=false
+Categories=Game;Settings;Utility;
+StartupNotify=true

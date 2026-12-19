@@ -28,7 +28,12 @@ import termios
 import threading
 import time
 import collections
+import json
+import textwrap
 import shutil
+from pathlib import Path
+
+import proton_procs
 
 try:
     import psutil
@@ -196,6 +201,7 @@ class ProcGroupSampler:
         self.root_pid = root_pid
         self.wineprefix = wineprefix
         self.procs = {}          # pid -> persistent psutil.Process
+        self.strong = set()      # pids that provably belong to this launch
         self._last_discovery = 0.0
 
         # Wine sets a process's name/comm to the actual Windows exe (Linux
@@ -211,48 +217,54 @@ class ProcGroupSampler:
         stem = os.path.splitext(os.path.basename(target))[0].lower()
         self._needle = stem
         self.cpu_count = psutil.cpu_count(logical=True) or 1
+        # We and everything above us (the launcher script, the terminal) carry the same environment: never count them.
+        me = psutil.Process(os.getpid())
+        self._skip = {me.pid} | {a.pid for a in me.parents()}
 
     def _discover(self):
-        found = set()
+        # strong: provably part of this launch (below it, or carrying this prefix in their environment).
+        # weak: only look related (same name or command line). Weak ones are shown, but never keep a session "alive".
+        found, strong = set(), set()
 
         try:
             root = psutil.Process(self.root_pid)
-            found.add(self.root_pid)
-            for c in root.children(recursive=True):
-                found.add(c.pid)
+            strong.add(self.root_pid)
+            strong.update(c.pid for c in root.children(recursive=True))
         except psutil.NoSuchProcess:
             pass
 
-        # System-wide sweep: match on target exe name, WINEPREFIX in env,
-        # or target exe name inside the command line. Any one is enough.
+        try:                                    # we are the subreaper: orphans of the launch hang below us
+            strong.update(c.pid for c in psutil.Process(os.getpid()).children(recursive=True))
+        except psutil.NoSuchProcess:
+            pass
+
         for p in psutil.process_iter(["pid", "name"]):
             pid = p.info["pid"]
-            if pid in found or pid in self.procs:
+            if pid in strong or pid in self._skip:
                 continue
-
-            matched = False
+            if pid not in self.strong:
+                try:
+                    if proton_procs.env_matches(p.environ(), self.wineprefix):     # Proton sets WINEPREFIX=<prefix>/pfx
+                        strong.add(pid)
+                        continue
+                except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+                    pass
+            else:
+                strong.add(pid)
+                continue
+            if pid in self.procs or not self._needle:
+                continue
             name = (p.info.get("name") or "").lower()
-            if name and self._needle and self._needle in name:
-                matched = True
-
-            if not matched:
+            weak = self._needle in name
+            if not weak:
                 try:
-                    env = p.environ()
-                    if env.get("WINEPREFIX") == self.wineprefix:
-                        matched = True
+                    weak = self._needle in " ".join(p.cmdline()).lower()
                 except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
                     pass
-
-            if not matched and self._needle:
-                try:
-                    cmdline = " ".join(p.cmdline()).lower()
-                    if self._needle in cmdline:
-                        matched = True
-                except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
-                    pass
-
-            if matched:
+            if weak:
                 found.add(pid)
+        found |= strong
+        self.strong |= strong
 
         # Register newly-found pids with persistent Process objects and
         # prime their cpu_percent baseline exactly once.
@@ -272,6 +284,7 @@ class ProcGroupSampler:
                     del self.procs[pid]
             except psutil.NoSuchProcess:
                 del self.procs[pid]
+        self.strong &= set(self.procs)           # forget pids that are gone, so a reused pid is never trusted
 
     def sample(self):
         now = time.time()
@@ -305,6 +318,35 @@ class ProcGroupSampler:
 
     def pid_set(self):
         return set(self.procs.keys())
+
+    def still_running(self, root_pid):
+        """Names of programs still alive besides the launched process and Wine's own helpers. A launcher that
+        starts the real game and quits must not look like the end of the session."""
+        names = []
+        for pid, p in list(self.procs.items()):
+            if pid == root_pid or pid not in self.strong:
+                continue
+            try:
+                if p.status() == psutil.STATUS_ZOMBIE:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)        # we are the subreaper: collect orphans that exited
+                    except ChildProcessError:
+                        pass
+                    continue
+                if not proton_procs.is_background(p.name()):
+                    names.append(p.name())
+            except psutil.NoSuchProcess:
+                pass
+        return names
+
+
+def become_subreaper():
+    """Orphaned grandchildren re-parent to us instead of init, so no descendant of the launch can slip away."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)            # PR_SET_CHILD_SUBREAPER
+    except Exception:
+        pass
 
 
 def kill_all(sampler, proc):
@@ -382,7 +424,7 @@ def build_tree_lines(rows, root_pid):
     return lines
 
 
-def read_output(master_fd, log_lines, lock):
+def read_output(master_fd, log_lines, lock, logfile=None):
     """Reads raw bytes from the pty master (not a line-buffered pipe) so we
     keep ANSI escape codes intact, then splits into lines ourselves."""
     buf = b""
@@ -398,6 +440,12 @@ def read_output(master_fd, log_lines, lock):
             line, buf = buf.split(b"\n", 1)
             with lock:
                 log_lines.append(line.decode(errors="replace"))
+            if logfile:
+                try:
+                    logfile.write(line + b"\n")
+                    logfile.flush()
+                except OSError:
+                    logfile = None
     if buf:
         with lock:
             log_lines.append(buf.decode(errors="replace"))
@@ -525,8 +573,20 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
     except OSError:
         pass
 
+    try:
+        launch = json.loads(os.environ.get("PROTON_LAUNCH") or "{}")
+    except ValueError:
+        launch = {}
+    if os.environ.get("PROTON_SANDBOX"):
+        cmd = [proton, "run", target]            # the sandbox reads PROTON_LAUNCH itself
+    else:
+        cmd = [str(x) for x in launch.get("wrap", [])] + [proton] + \
+            [str(x) for x in launch.get("args", ["run", target])]
+        cmd += exe_args()
+    become_subreaper()
     proc = subprocess.Popen(
-        [proton, "run", target],
+        cmd,
+        cwd=run_dir(target),
         stdout=slave_fd,
         stderr=slave_fd,
         stdin=subprocess.DEVNULL,
@@ -536,13 +596,30 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
 
     log_lines = collections.deque(maxlen=5000)
     lock = threading.Lock()
-    threading.Thread(target=read_output, args=(master_fd, log_lines, lock), daemon=True).start()
+    run_log = None
+    try:
+        state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "proton-launch"
+        state.mkdir(parents=True, exist_ok=True)
+        run_log = open(state / "last-run.log", "wb")
+    except OSError:
+        pass
+    for note in filter(None, os.environ.get("PROTON_PROFILE_NOTES", "").split("\n")):
+        log_lines.append(f"[profile] {note}")
+    threading.Thread(target=read_output, args=(master_fd, log_lines, lock, run_log), daemon=True).start()
 
+    started_at = time.time()
+    try:
+        import proton_assist
+        proton_assist.write_last_run(exe=target, prefix=prefix, runner=os.environ.get("PROTON_REAL", proton),
+                                     sandbox=bool(os.environ.get("PROTON_SANDBOX")), started=started_at, exit=None, seconds=None)
+    except Exception:
+        pass
     sampler = ProcGroupSampler(proc.pid, prefix, target)
     total_ram = psutil.virtual_memory().total
     gpu_mem_total = None
 
     exit_code = None
+    root_exit, leftovers = None, []
     last_gpu = None          # (sm%, mem%)
     last_gpu_vram = None     # MB
     last_stats_check = 0.0
@@ -553,6 +630,7 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
     kill_pids = set()
     force_killed = False
     closing_start = None
+    hints = []
 
     header_lines = [
         f"Proton : {os.environ.get('PROTON_REAL', proton)}",
@@ -560,6 +638,8 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
         f"Prefix : {prefix}",
         f"Size   : {size_str}",
     ]
+    if os.environ.get("PROTON_PROFILE_SUMMARY"):
+        header_lines.append(f"Profile: {os.environ['PROTON_PROFILE_SUMMARY']}")
     if os.environ.get("PROTON_SANDBOX"):
         header_lines.append("Sandbox: ON - private display, network gated (events in log below)")
     dll_entries = parse_dll_overrides(dll_overrides_str)
@@ -606,7 +686,17 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
         if exit_code is None:
             ret = proc.poll()
             if ret is not None:
+                root_exit = ret
+                leftovers = sampler.still_running(proc.pid)
+                if leftovers:
+                    ret = None                                   # the launcher left, the program did not
+            if ret is not None:
                 exit_code = ret
+                try:
+                    import proton_assist
+                    proton_assist.write_last_run(update=True, exit=ret, seconds=time.time() - started_at)
+                except Exception:
+                    pass
 
         key = stdscr.getch()
         if key == curses.KEY_MOUSE:
@@ -715,6 +805,8 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
         if exit_code is None:
             if kill_requested_at is not None:
                 log_status = "Terminating..."
+            elif root_exit is not None:
+                log_status = f"Launcher exited ({root_exit}), still running: {', '.join(sorted(set(leftovers))[:3])} - q to kill"
             else:
                 log_status = "Running - q to kill"
         else:
@@ -738,17 +830,30 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
             row += 1
         logwin.noutrefresh()
 
-        # ---- exit overlay: big, hard to miss, auto-closes ----
+        # ---- exit overlay: big, hard to miss. Auto-closes, unless the log shows a known problem ----
         should_break = False
         if exit_code is not None:
             if closing_start is None:
                 closing_start = time.time()
+                if exit_code != 0:
+                    try:
+                        import proton_profile
+                        with lock:
+                            hints = proton_profile.scan_log("\n".join(log_lines))
+                    except Exception:
+                        hints = []
             elapsed = time.time() - closing_start
             remaining = max(0, 3 - int(elapsed))
 
             alert_attr = (curses.color_pair(5) | curses.A_BOLD) if has_color else (curses.A_BOLD | curses.A_REVERSE)
 
-            ow, oh = 46, 7
+            ow = min(max(46, W - 10), 78) if hints else 46
+            ow = min(ow, W)
+            wrapped = []
+            for h in hints[:4]:
+                wrapped += textwrap.wrap("- " + h, max(10, ow - 4)) or []
+            oh = 7 + (len(wrapped) + 1 if hints else 0)
+            oh = min(oh, H)
             oy = max(0, (H - oh) // 2)
             ox = max(0, (W - ow) // 2)
             overlay = curses.newwin(oh, ow, oy, ox)
@@ -758,12 +863,23 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
             overlay.attroff(alert_attr)
             safe_addnstr(overlay, 1, 2, "PROCESS ENDED", ow - 4, alert_attr | curses.A_UNDERLINE)
             safe_addnstr(overlay, 2, 2, f"Exit code: {exit_code}", ow - 4)
-            dots = "." * (remaining + 1) if remaining > 0 else "!"
-            safe_addnstr(overlay, 4, 2, f"Closing window in {remaining}{dots}", ow - 4, alert_attr)
-            safe_addnstr(overlay, 5, 2, "(Enter to close now)", ow - 4)
+            row = 3
+            if hints:
+                safe_addnstr(overlay, row, 2, "Possible causes:", ow - 4, curses.A_BOLD)
+                row += 1
+                for line in wrapped:
+                    if row >= oh - 3:
+                        break
+                    safe_addnstr(overlay, row, 2, line, ow - 4)
+                    row += 1
+                safe_addnstr(overlay, oh - 3, 2, "Press Enter to close", ow - 4, alert_attr)
+            else:
+                dots = "." * (remaining + 1) if remaining > 0 else "!"
+                safe_addnstr(overlay, 4, 2, f"Closing window in {remaining}{dots}", ow - 4, alert_attr)
+                safe_addnstr(overlay, 5, 2, "(Enter to close now)", ow - 4)
             overlay.noutrefresh()
 
-            if elapsed >= 3.0:
+            if elapsed >= 3.0 and not hints:
                 should_break = True
 
         curses.doupdate()
@@ -772,7 +888,82 @@ def main(stdscr, proton, target, prefix, size_str, dll_overrides_str=""):
             break
 
 
+def exe_args():
+    """Extra arguments for the program itself (a link handed over by the desktop), as a JSON list."""
+    try:
+        v = json.loads(os.environ.get("PROTON_EXE_ARGS") or "[]")
+        return [str(a) for a in v] if isinstance(v, list) else []
+    except ValueError:
+        return []
+
+
+def run_dir(target):
+    """Start the program in its own folder, like Steam does. Many games load files relative to it.
+    (The sandbox sets its own working folder.)"""
+    d = os.path.dirname(os.path.realpath(target))
+    return d if os.path.isdir(d) and not os.environ.get("PROTON_SANDBOX") else None
+
+
+def headless(proton, target, prefix, size_str, dll_overrides_str=""):
+    """Run without a terminal: same command, output to last-run.log, a notification if it fails."""
+    import proton_profile
+    try:
+        launch = json.loads(os.environ.get("PROTON_LAUNCH") or "{}")
+    except ValueError:
+        launch = {}
+    if os.environ.get("PROTON_SANDBOX"):
+        cmd = [proton, "run", target]
+    else:
+        cmd = [str(x) for x in launch.get("wrap", [])] + [proton] + [str(x) for x in launch.get("args", ["run", target])]
+        cmd += exe_args()
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "proton-launch"
+    state.mkdir(parents=True, exist_ok=True)
+    log = state / "last-run.log"
+    import proton_assist
+    t0 = time.time()
+    proton_assist.write_last_run(exe=target, prefix=prefix, runner=os.environ.get("PROTON_REAL", proton),
+                                 sandbox=bool(os.environ.get("PROTON_SANDBOX")), started=t0, exit=None, seconds=None)
+    with open(log, "wb") as f:
+        for note in filter(None, os.environ.get("PROTON_PROFILE_NOTES", "").split("\n")):
+            f.write(f"[profile] {note}\n".encode())
+        f.flush()
+        become_subreaper()
+        p = subprocess.Popen(cmd, cwd=run_dir(target), stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        sampler = ProcGroupSampler(p.pid, prefix, target)
+        code = p.wait()
+        # The launcher may quit while the program it started keeps running: wait for the whole session, not just the first process.
+        while True:
+            sampler.sample()
+            if not sampler.still_running(p.pid):
+                break
+            time.sleep(2)
+    seconds = time.time() - t0
+    proton_assist.write_last_run(update=True, exit=code, seconds=seconds)
+    hints = proton_profile.scan_log(log.read_text(errors="replace")) if (code != 0 or seconds < proton_assist.SHORT_RUN_SECONDS) else []
+    body = proton_assist.finish_message(target, code, seconds, hints)
+    if os.environ.get("PROTON_QUIET_SHORT") and code == 0:
+        body = ""                      # handing a link to a running program is supposed to be over quickly
+    if body:
+        fix = None
+        try:
+            import proton_smart
+            smart = proton_smart.after_run(target, code, seconds, log.read_text(errors="replace"))
+            if smart["extra"]:
+                body = body.split(" Open the crash helper")[0] + " " + smart["extra"]
+            fix = smart["fix"]
+            proton_smart.notify(body, target, fix, bool(os.environ.get("PROTON_SANDBOX")))
+        except Exception:
+            if shutil.which("notify-send"):
+                subprocess.run(["notify-send", "-u", "critical", "Run with Proton", body])
+        print(body, file=sys.stderr)
+    return code
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--headless":
+        if len(sys.argv) not in (6, 7):
+            sys.exit(1)
+        sys.exit(headless(*sys.argv[2:7]))
     if len(sys.argv) not in (5, 6):
         print("usage: proton_monitor.py PROTON TARGET PREFIX SIZE_STR [DLL_OVERRIDES]")
         sys.exit(1)
